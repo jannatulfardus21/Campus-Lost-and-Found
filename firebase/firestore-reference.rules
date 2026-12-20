@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function verifiedDiu() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.lower().matches('[^@]+@diu[.]edu[.]bd');
+    }
+
+    function isBlocked(uid) {
+      return exists(/databases/$(database)/documents/blockedUsers/$(uid));
+    }
+
+    function activeMember() {
+      return verifiedDiu() && !isBlocked(request.auth.uid);
+    }
+
+    // Admin roles can only be assigned in the Firebase console or trusted server.
+    function isAdmin() {
+      return activeMember()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.enabled == true;
+    }
+
+    function textWithin(value, maxLength) {
+      return value is string && value.size() > 0 && value.size() <= maxLength;
+    }
+
+    match /admins/{uid} {
+      allow get: if verifiedDiu() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /blockedUsers/{uid} {
+      allow get: if (verifiedDiu() && request.auth.uid == uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.auth.uid != uid
+        && !exists(/databases/$(database)/documents/admins/$(uid))
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && request.resource.data.keys().hasOnly(['blocked'])
+        && request.resource.data.blocked == true;
+      allow delete: if isAdmin();
+    }
+
+    match /users/{uid} {
+      allow get: if activeMember() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if activeMember()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'email', 'updatedAt'])
+        && textWithin(request.resource.data.name, 100)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /items/{itemId} {
+      allow read: if activeMember();
+
+      allow create: if activeMember()
+        && request.resource.data.keys().hasOnly([
+          'title', 'location', 'description', 'contact', 'category',
+          'type', 'date', 'createdAt', 'ownerId', 'resolved', 'photo'
+        ])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.resolved == false
+        && request.resource.data.type in ['Lost', 'Found']
+        && request.resource.data.category in ['Other','Electronics','ID Card','Books','Bag','Keys','Wallet','Clothing']
+        && textWithin(request.resource.data.title, 100)
+        && textWithin(request.resource.data.location, 100)
+        && textWithin(request.resource.data.description, 500)
+        && request.resource.data.contact is string
+        && request.resource.data.contact.matches('[+]?[0-9]{7,15}')
+        && request.resource.data.date is timestamp
+        && request.resource.data.createdAt == request.time
+        && (!('photo' in request.resource.data)
+          || (request.resource.data.photo is bytes
+            && request.resource.data.photo.size() <= 250000));
+
+      allow update: if activeMember()
+        && (resource.data.ownerId == request.auth.uid || isAdmin())
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['resolved'])
+        && request.resource.data.resolved == true;
+
+      allow delete: if activeMember()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    function validChat(chatId) {
+      let d = request.resource.data;
+      let report = get(/databases/$(database)/documents/items/$(d.itemId));
+      return d.keys().hasOnly(['itemId', 'itemTitle', 'ownerId', 'requesterId', 'participants'])
+        && d.itemId is string && d.ownerId is string
+        && d.requesterId == request.auth.uid
+        && d.ownerId != request.auth.uid
+        && d.participants == [request.auth.uid, d.ownerId]
+        && chatId == d.itemId + '_' + request.auth.uid
+        && report.data.ownerId == d.ownerId
+        && report.data.title == d.itemTitle
+        && exists(/databases/$(database)/documents/users/$(d.ownerId))
+        && !isBlocked(d.ownerId);
+    }
+
+    function chatParticipant(chatId) {
+      return activeMember()
+        && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+    }
+
+    match /chats/{chatId} {
+      allow read: if activeMember() && request.auth.uid in resource.data.participants;
+      allow create: if activeMember() && validChat(chatId);
+      // Reopening a conversation can repeat an identical write, never change its participants.
+      allow update: if activeMember()
+        && request.auth.uid in resource.data.participants
+        && request.resource.data == resource.data;
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if chatParticipant(chatId);
+        allow create: if chatParticipant(chatId)
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'createdAt'])
+          && request.resource.data.senderId == request.auth.uid
+          && textWithin(request.resource.data.text, 1000)
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}
